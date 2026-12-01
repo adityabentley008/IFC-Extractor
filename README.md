@@ -6,9 +6,10 @@ conventions for `SelfSupported` towers.
 Common-data extraction also supports OpenTower monopole exports with explicit
 `Pole` components; direct OTXML conversion remains SST-only.
 
-**The IFC is the only input file.** No original OTXML, section catalog, EC schema,
+**The IFC is the only required input file.** No original OTXML, section catalog, EC schema,
 iModel credentials, connector installation, or connector source imports are
 required. The package produces OTXML; it does not create an iModel.
+Optional mount-section enrichment uses authenticated catalog APIs as described below.
 
 ## IFC to common data X
 
@@ -44,11 +45,116 @@ shared `members` array. Each pole member represents the source Pole object,
 not a separate IFC beam, and refers to the shared endpoint nodes; no section,
 material, or beta angle is invented. Pole dimensions are unconverted source
 values with units marked unknown; confirm their units before using them. Missing
-endpoints are reported in the member's `extractionIssues`. Other nested components, including rad
-centers and any mounts or antennas present, follow the existing generic
-`memberGroups` behavior; they are not separately normalized as monopole
-equipment. The supplied monopole sample has no separate IFC physical beams.
+endpoints are reported in the member's `extractionIssues`. Other nested components,
+including rad centers and antennas, follow the existing generic `memberGroups`
+behavior. The supplied monopole sample has no separate IFC physical beams.
 `--allow-partial` applies to SST panel counts, not monopole pole counts.
+
+For SST and monopole IFCs with OpenTower mounts, `mounts` contains source
+mount properties, type, IFC identity, parent rad-center IFC ID, and IDs of
+its members. The shared `members` and `nodes` arrays contain those members
+and their source endpoint coordinates. Source types are preserved as-is, with
+no mount-type allowlist. Mount section/profile and material names are retained,
+but mount-member section geometry and material assignments are not normalized from IFC;
+each affected member has an `extractionIssues` entry. This remains true with
+`--calculateSectionProfiles`. Mount dimension units have not been confirmed;
+the values are unconverted and labeled `unknown`. `--compact` still retains
+the normalized mount details but removes additional source property sets.
+Use `--resolveMountSections` for optional catalog-based section assignments.
+
+The independent OTXML generator consumes `mounts` and writes MountProperties,
+Mounts, and MountNodes for SST and monopole towers. It omits missing mount
+section IDs and warns: the connector needs valid section assignments to render
+those members, so XSD-valid output alone does not guarantee a usable iModel.
+
+### Mount section catalogs (TypeScript)
+
+`--resolveMountSections` ports the Detector catalog lookup and section collection
+flow to TypeScript. It does not import, execute or require the reference Python
+files, SQLite databases, or the Detector installation. Ordinary extraction remains
+offline and unchanged without this flag. The flag can be combined with
+`--compact`, `--allowPartial` and `--calculateSectionProfiles`.
+
+Edit [mount-catalog.local.json](./mount-catalog.local.json) in the package root
+and fill in these settings. The file is loaded automatically when
+`--resolveMountSections` is used; no PowerShell environment setup is required.
+It is ignored by Git because it contains your token. On a fresh checkout, copy
+[mount-catalog.example.json](./mount-catalog.example.json) to
+`mount-catalog.local.json` first.
+
+Nonempty JSON values override environment variables. Blank or omitted values
+leave any environment variables in effect, so existing environment-based usage
+continues to work. The file is located relative to the installed package, not the
+terminal's current directory. Invalid JSON, unknown keys and invalid types fail
+explicitly. Default-pipe dimensions may be JSON numbers or strings; leave both
+blank if no default-pipe fallback is required.
+
+| Setting | Value |
+| --- | --- |
+| `IFC_MOUNT_BFF_URL` | Full HTTPS GraphQL endpoint supporting `retrieveMountCatalogSharedAccessKey` |
+| `IFC_MOUNT_SECTIONS_URL` | Full HTTPS batch section endpoint (including the final `s` used in Detector's `SPCSectionAPIUrl + "s"`) |
+| `IFC_MOUNT_ACCESS_TOKEN` | Bearer token authorized for both services |
+| `IFC_MOUNT_DEFAULT_PIPE_OUTSIDE_DIAMETER` | `Outside_Dia` from the legacy **Pipe2STD** database record, in inches; required if default-pipe fallback is needed |
+| `IFC_MOUNT_DEFAULT_PIPE_NOMINAL_THICKNESS` | `Nominal_Thickness` from that record, in inches; required with the outside diameter |
+
+Use your approved credential tooling to populate the token; never commit it.
+URLs must be HTTPS and must not contain embedded usernames/passwords. The bearer
+token is sent only to the configured catalog/section endpoints, not to the catalog
+download URL. Network requests time out and malformed/error responses stop extraction
+without writing output; authentication/service failures never masquerade as missing sections.
+
+```powershell
+npm run extract -- "C:\data\mounts.ifc" "C:\data\mounts-sections.json" --compact --resolveMountSections
+```
+
+Mount type/manufacturer/model select the catalog. Section names match its
+`SectionDetails`, whose shape specifications select the section API table.
+Repeated catalogs and section queries are cached within the extraction. If a
+catalog is unavailable or metadata is missing, the extractor reports this and
+queries using the source section name and profile-type prefix (for example
+`FlatBar` from `FlatBar_10_0.5`); it never derives dimensions from that label.
+Designations receive the legacy `X.` to `X0.` normalization. Pipe, rectangular
+HSS, channel, wide flange, single/double angle, plate and rod dimensions are mapped
+into shared `sections`, with collision-free IDs assigned to mount members'
+`sectionId`. Existing tower sections, explicit member assignments, materials,
+endpoints and beta angles are unchanged.
+
+Legacy **RB1** substitution for unsupported/custom shapes and **Pipe2STD**
+substitution for unresolved sections are retained. Each substituted member gets
+an explicit `extractionIssues` entry and warning, also retained in compact JSON.
+Pipe dimensions must be provided from the database record rather than guessed.
+No synthetic rigid members or unused rigid sections are added. Fallback geometry
+is an assumed replacement, **not recovered IFC geometry**. Catalog-derived
+section dimensions are interpreted in inches, matching Detector's convention;
+confirm the API's units before use.
+
+The port rejects ambiguous matches and missing/malformed dimensions rather than
+silently using zeroes. Pipe `ID` is required; the
+legacy `A` alias is not used as an inner diameter because it may represent area.
+The legacy channel `FlangeWidth=0` placeholder is retained. An omitted API
+response item, `results: null`, or an empty `results` array is reported as
+unresolved. If default-pipe dimensions are configured, the legacy fallback is
+used; otherwise the affected member has no `sectionId` and a warning is recorded.
+If only some catalog candidates for a member resolve, its section remains
+unassigned rather than choosing an ambiguous match. When one designation returns
+multiple results, the first is used as in the legacy implementation, with a
+warning. Assignments are applied only after the remaining response has been
+validated.
+
+For API callers, the existing synchronous extraction API stays unchanged:
+
+```ts
+const result = convertIfcToCommonData(ifcText, fileName);
+const catalogWarnings = await resolveMountSections(result.data, mountSectionCatalogOptions());
+```
+
+These functions are exported from the package root. `resolveMountSections`
+updates `data.sections`, mount member assignments and `data.notes`, and returns
+the new warnings. `result.warnings` describes the original IFC pass; after
+enrichment use the updated `data.notes` for the combined report. This does not
+calculate section contours. Channel/wide-flange dimensions include
+`WebThickness`, `FlangeWidth` and `FlangeThickness`; downstream OTXML schemas
+and consumers must support these attributes before generating those shapes.
 
 The JSON contains project and tower metadata, panel/leg/face/segment hierarchy,
 members and their node/section/material references, optional section contours,

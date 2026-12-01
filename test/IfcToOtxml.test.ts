@@ -8,6 +8,7 @@ import { convertIfcFiles } from "../src/ConvertIfc";
 import { angleContour, fixture } from "./fixtures/TowerIfc";
 import { convertIfcToCommonData } from "../src/IfcToCommonData";
 import { convertIfcToCommonDataFiles } from "../src/ConvertIfcToCommonData";
+import { CatalogRequest, MountSectionCatalogOptions, mountSectionCatalogOptions, resolveMountSections } from "../src/MountSectionCatalog";
 
 function all(node: Element, name: string): Element[] {
     const found = node.name === name ? [node] : [];
@@ -52,7 +53,348 @@ ENDSEC;
 END-ISO`);
 }
 
+function mountFixture(input = fixture(), type = "SectorFrame"): string {
+    const tower = /^#(\d+)=IFCBUILDING\('tower'/m.exec(input)![1];
+    return input.replace(/\r?\nENDSEC;\r?\nEND-ISO/, `
+#9200=IFCBUILDINGSTOREY('rad',$,'RadCenter',$,$,$,$,$,.ELEMENT.,$);
+#9201=IFCPROPERTYSINGLEVALUE('ComponentName',$,IFCTEXT('RadCenter'),$);
+#9202=IFCPROPERTYSET('props',$,'[OpenTower].[RadCenter]',$,(#9201));
+#9203=IFCRELDEFINESBYPROPERTIES('props',$,$,$,(#9200),#9202);
+#9204=IFCRELNESTS('nest',$,$,$,#${tower},(#9200));
+#9210=IFCSPACE('mount',$,'Mount_1',$,$,$,$,$,.ELEMENT.,.NOTDEFINED.,$);
+#9211=IFCPROPERTYSINGLEVALUE('ComponentName',$,IFCTEXT('Mount'),$);
+#9212=IFCPROPERTYSINGLEVALUE('MountID',$,IFCREAL(1.),$);
+#9213=IFCPROPERTYSINGLEVALUE('Label',$,IFCTEXT('Mount label'),$);
+#9214=IFCPROPERTYSINGLEVALUE('Type',$,IFCTEXT('${type}'),$);
+#9215=IFCPROPERTYSINGLEVALUE('Elevation',$,IFCREAL(100.),$);
+#9216=IFCPROPERTYSINGLEVALUE('Stand',$,IFCREAL(3.45),$);
+#9217=IFCPROPERTYSINGLEVALUE('Facerotation',$,IFCREAL(22.903),$);
+#9218=IFCPROPERTYSET('props',$,'[OpenTower].[Mount]',$,(#9211,#9212,#9213,#9214,#9215,#9216,#9217));
+#9219=IFCRELDEFINESBYPROPERTIES('props',$,$,$,(#9210),#9218);
+#9220=IFCRELNESTS('nest',$,$,$,#9200,(#9210));
+#9221=IFCRELAGGREGATES('aggregate',$,$,$,#9200,(#9210));
+#9230=IFCBUILDINGELEMENTPART('members',$,'MountMembers',$,$,$,$,$);
+#9231=IFCRELNESTS('nest',$,$,$,#9210,(#9230));
+#9240=IFCMEMBER('member',$,'Member_1',$,$,$,$,$);
+#9241=IFCPROPERTYSINGLEVALUE('ComponentName',$,IFCTEXT('MountMember'),$);
+#9242=IFCPROPERTYSINGLEVALUE('Start Point',$,IFCTEXT('0,1,-1'),$);
+#9243=IFCPROPERTYSINGLEVALUE('End Point',$,IFCTEXT('1,2,3'),$);
+#9244=IFCPROPERTYSINGLEVALUE('Section',$,IFCTEXT('Pipe_2.38_1.02'),$);
+#9245=IFCPROPERTYSINGLEVALUE('SectionName',$,IFCTEXT('Pipe 2STD'),$);
+#9246=IFCPROPERTYSINGLEVALUE('MaterialName',$,IFCTEXT('A36'),$);
+#9247=IFCPROPERTYSINGLEVALUE('BetaAngle',$,IFCTEXT('45'),$);
+#9248=IFCPROPERTYSINGLEVALUE('Type',$,IFCTEXT('Tieback'),$);
+#9249=IFCPROPERTYSET('props',$,'[OpenTower].[MountMember]',$,(#9241,#9242,#9243,#9244,#9245,#9246,#9247,#9248));
+#9250=IFCRELDEFINESBYPROPERTIES('props',$,$,$,(#9240),#9249);
+#9251=IFCRELNESTS('nest',$,$,$,#9230,(#9240));
+ENDSEC;
+END-ISO`);
+}
+
 describe("OpenTower IFC to OTXML", () => {
+    it("resolves mount sections from catalog APIs, caches lookups and preserves IFC geometry", async () => {
+        const { data } = convertIfcToCommonData(mountFixture(), "mount.ifc");
+        const mount = data.mounts![0];
+        mount.manufacturer = 'Maker "quoted"';
+        mount.modelName = "Model";
+        const member = data.members.find((entry) => entry.id === mount.members[0])!;
+        data.members.push({ ...member, id: "another-mount-member" });
+        data.mounts!.push({ ...mount, id: "2", members: ["another-mount-member"] });
+        const originalSections = JSON.stringify(data.sections);
+        const originalNodes = JSON.stringify(data.nodes);
+        const calls: string[] = [];
+        const options: MountSectionCatalogOptions = {
+            bffUrl: "https://catalog.example/graphql", sectionsUrl: "https://sections.example/sections", accessToken: "test-token",
+            request: async (url, body, token) => {
+                calls.push(url);
+                if (url === "https://catalog.example/graphql") {
+                    assert.equal(token, "test-token");
+                    assert((body as { query: string }).query.includes('mountType: "sectorframe"'));
+                    assert((body as { query: string }).query.includes(JSON.stringify(mount.manufacturer)));
+                    return { data: { retrieveMountCatalogSharedAccessKey: { fileSharedAccessService: "https://download.example/mount" } } };
+                }
+                if (url === "https://download.example/mount") {
+                    assert.equal(token, undefined);
+                    return { SectionDetails: [{ SectionName: "Pipe 2STD", ShapeName: "Pipe#Standard#AISC14-PIPE" }] };
+                }
+                assert.equal(url, "https://sections.example/sections");
+                assert.equal(token, "test-token");
+                assert.deepEqual(body, [{ tableName: "RoundHSSPipeSection", designation: "Pipe 2STD" }]);
+                return [{ tableName: "RoundHSSPipeSection", designation: "Pipe 2STD", results: [{ data: { OD: "2.375", ID: "2.067", A: "1.07" } }] }];
+            },
+        };
+        const warnings = await resolveMountSections(data, options);
+        assert.equal(calls.length, 3);
+        assert.equal(JSON.stringify(data.nodes), originalNodes);
+        assert.equal(JSON.stringify(data.sections.slice(0, -1)), originalSections);
+        const section = data.sections[data.sections.length - 1];
+        assert.equal(section.shape, "PIPE");
+        assert.deepEqual(section.dimensions, { OuterDiameter: 2.375, InnerDiameter: 2.067 });
+        assert.equal(member.sectionId, section.id);
+        assert.equal(data.members[data.members.length - 1].sectionId, section.id);
+        assert.equal(member.sectionName, "Pipe 2STD");
+        assert.equal(member.extractionIssues, undefined);
+        assert(warnings.some((warning) => warning.includes("Resolved 2 mount member")));
+        assert(!data.notes!.some((note) => note.includes("mount member sections are not normalized")));
+    });
+
+    it("ports catalog shape/dimension mappings and normalizes X. designations", async () => {
+        const { data } = convertIfcToCommonData(mountFixture(), "mount.ifc");
+        const original = data.members.find((entry) => entry.id === "9240")!;
+        const specs = [
+            { name: "FB 1/2x10", shape: "FlatBar_10_0.5", table: "PlateSection", raw: { ZD: 10, YD: 0.5 }, expected: { Width: 10, Depth: 0.5, Thickness: 10 } },
+            { name: "HSS4X4X.25", shape: "HSSRect_4", table: "RectangularHSSTubeSection", raw: { tnom: 0.25, b: 4, ht: 4 }, expected: { Tnom: 0.25, Width: 4, Depth: 4 } },
+            { name: "C6", shape: "Channel_6", table: "ChannelSection", raw: { d: 6, bf: 2, tf: 0.3, tw: 0.2 }, expected: { Depth: 6, Width: 2, FlangeThickness: 0.3, WebThickness: 0.2, FlangeWidth: 0 } },
+            { name: "W8", shape: "W_8", table: "W_M_S_HP_Section", raw: { d: 8, bf: 6, tf: 0.4, tw: 0.3 }, expected: { Depth: 8, FlangeWidth: 6, FlangeThickness: 0.4, WebThickness: 0.3 } },
+            { name: "L2", shape: "L_2", table: "SingleAngleSection", raw: { D: 2, B: 2, T: 0.25 }, expected: { Depth: 2, Width: 2, Thickness: 0.25 } },
+        ];
+        data.mounts![0].members = [];
+        data.members = data.members.filter((member) => member.id !== original.id);
+        for (const [index, spec] of specs.entries()) {
+            const id = `mapped-${index}`;
+            data.members.push({ ...original, id, sectionName: spec.name, sectionProfile: spec.shape });
+            data.mounts![0].members.push(id);
+        }
+        const request: CatalogRequest = async (_url, body) => {
+            const queries = body as Array<{ tableName: string; designation: string }>;
+            assert.equal(queries.length, specs.length);
+            assert.equal(queries[1].designation, "HSS4X4X0.25");
+            return queries.map((query, index) => {
+                assert.equal(query.tableName, specs[index].table);
+                return { ...query, results: [{ data: specs[index].raw }] };
+            });
+        };
+        await resolveMountSections(data, { bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example",
+            accessToken: "test-token", request });
+        for (const [index, spec] of specs.entries()) {
+            const member = data.members.find((entry) => entry.id === `mapped-${index}`)!;
+            assert.deepEqual(data.sections.find((section) => section.id === member.sectionId)!.dimensions, spec.expected);
+        }
+    });
+
+    it("records legacy RB1 and default-pipe substitutions without claiming IFC geometry", async () => {
+        for (const rigid of [true, false]) {
+            const { data } = convertIfcToCommonData(mountFixture(), "mount.ifc");
+            const member = data.members.find((entry) => entry.id === "9240")!;
+            if (rigid) { member.sectionName = "RIGID"; member.sectionProfile = "Custom#Standard#AISC14-CUSTOM-SHAPE"; }
+            const warnings = await resolveMountSections(data, {
+                bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example", accessToken: "test-token",
+                defaultPipe: { outsideDiameter: 2.375, nominalThickness: 0.154 },
+                request: async (_url, body) => {
+                    const query = (body as Array<{ tableName: string; designation: string }>)[0];
+                    if (rigid) assert.deepEqual(query, { tableName: "RodSection", designation: "RB1" });
+                    return [{ ...query, results: rigid ? [{ data: { yd: 1 } }] : null }];
+                },
+            });
+            const section = data.sections.find((entry) => entry.id === member.sectionId)!;
+            assert.deepEqual(section.dimensions, rigid ? { Diameter: 1 } : { Radius: 1.1875, WallThickness: 0.154 });
+            assert(member.extractionIssues!.some((issue) => issue.includes(rigid ? "RB1 substitution" : "Pipe2STD fallback")));
+            assert(warnings.some((warning) => warning.includes(rigid ? "not recovered IFC geometry" : "assumed replacement")));
+        }
+    });
+
+    it("handles omitted or empty section results without losing resolved assignments", async () => {
+        for (const withFallback of [false, true]) {
+            const { data } = convertIfcToCommonData(mountFixture(), "mount.ifc");
+            const original = data.members.find((member) => member.id === "9240")!;
+            const mount = data.mounts![0];
+            for (let index = 1; index < 18; index++) {
+                const member = { ...original, id: `extra-${index}`, sectionName: `Pipe ${index}` };
+                data.members.push(member);
+                mount.members.push(member.id);
+            }
+            const warnings = await resolveMountSections(data, {
+                bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example", accessToken: "test-token",
+                ...(withFallback ? { defaultPipe: { outsideDiameter: 2.375, nominalThickness: 0.154 } } : {}),
+                request: async (_url, body) => {
+                    const queries = body as Array<{ tableName: string; designation: string }>;
+                    assert.equal(queries.length, 18);
+                    return queries.slice(0, 17).map((query, index) => ({
+                        ...query, results: index === 1 ? [] : [{ data: { OD: 2.375, ID: 2.067 } }],
+                    }));
+                },
+            });
+            assert(data.members.find((member) => member.id === "9240")!.sectionId);
+            for (const id of ["extra-1", "extra-17"]) {
+                const member = data.members.find((entry) => entry.id === id)!;
+                assert.equal(member.sectionId !== undefined, withFallback);
+                assert(member.extractionIssues!.some((issue) => issue.includes(withFallback ? "Pipe2STD fallback" : "section unresolved")));
+            }
+            assert(warnings.some((warning) => warning.includes("API omitted") && warning.includes("Pipe 17")));
+            assert(warnings.some((warning) => warning.includes("found no results") && warning.includes("Pipe 1")));
+            assert(warnings.some((warning) => warning.includes(withFallback ? "18 mount member section assignments" : "16 mount member section assignments")));
+        }
+    });
+
+    it("leaves a member unresolved if only some matching catalog sections are returned", async () => {
+        const { data } = convertIfcToCommonData(mountFixture(), "mount.ifc");
+        const mount = data.mounts![0];
+        mount.manufacturer = "Maker";
+        mount.modelName = "Model";
+        const warnings = await resolveMountSections(data, {
+            bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example", accessToken: "test-token",
+            defaultPipe: { outsideDiameter: 2.375, nominalThickness: 0.154 },
+            request: async (url, body) => {
+                if (url === "https://catalog.example") return { data: { retrieveMountCatalogSharedAccessKey: { fileSharedAccessService: "https://download.example" } } };
+                if (url === "https://download.example") return { SectionDetails: [
+                    { SectionName: "Pipe 2STD", ShapeName: "PIPE" },
+                    { SectionName: "PIPE 2STD", ShapeName: "ROUND" },
+                ] };
+                const queries = body as Array<{ tableName: string; designation: string }>;
+                assert.equal(queries.length, 2);
+                return queries.slice(0, 1).map((query) => ({ ...query, results: [{ data: { OD: 2.375, ID: 2.067 } }] }));
+            },
+        });
+        const member = data.members.find((entry) => entry.id === "9240")!;
+        assert(warnings.some((warning) => warning.includes("some matching catalog sections were not returned")));
+        assert.equal(member.sectionId, undefined);
+    });
+
+    it("uses the first of multiple results as in the legacy section service", async () => {
+        const { data } = convertIfcToCommonData(mountFixture(), "mount.ifc");
+        const warnings = await resolveMountSections(data, {
+            bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example", accessToken: "test-token",
+            request: async (_url, body) => (body as Array<{ tableName: string; designation: string }>).map((query) => ({
+                ...query, results: [{ data: { OD: 2.375, ID: 2.067 } }, { data: { OD: 4, ID: 3 } }],
+            })),
+        });
+        const member = data.members.find((entry) => entry.id === "9240")!;
+        assert.deepEqual(data.sections.find((section) => section.id === member.sectionId)!.dimensions,
+            { OuterDiameter: 2.375, InnerDiameter: 2.067 });
+        assert(warnings.some((warning) => warning.includes("2 results") && warning.includes("using the first")));
+    });
+
+    it("rejects malformed API data atomically rather than substituting on service errors", async () => {
+        const responses: unknown[] = [
+            { errors: [{ message: "no" }] },
+            [{ tableName: "RoundHSSPipeSection", designation: "Pipe 2STD", results: {} }],
+            [{ tableName: "RoundHSSPipeSection", designation: "Pipe 2STD", results: [{ data: { OD: 2, ID: "bad" } }] }],
+            [{ tableName: "RoundHSSPipeSection", designation: "Pipe 2STD", results: [{ data: { OD: 2, ID: 3 } }] }],
+        ];
+        for (const response of responses) {
+            const { data } = convertIfcToCommonData(mountFixture(), "mount.ifc");
+            const before = JSON.stringify(data);
+            await assert.rejects(() => resolveMountSections(data, {
+                bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example", accessToken: "test-token",
+                defaultPipe: { outsideDiameter: 2.375, nominalThickness: 0.154 }, request: async () => response,
+            }), /Mount section/);
+            assert.equal(JSON.stringify(data), before);
+        }
+    });
+
+    it("validates environment configuration without reading Python settings or credentials", () => {
+        assert.throws(() => mountSectionCatalogOptions({}), /IFC_MOUNT_BFF_URL/);
+        const env = { IFC_MOUNT_BFF_URL: "https://catalog.example", IFC_MOUNT_SECTIONS_URL: "https://sections.example",
+            IFC_MOUNT_ACCESS_TOKEN: "test-token" };
+        assert.equal(mountSectionCatalogOptions(env).defaultPipe, undefined);
+        assert.throws(() => mountSectionCatalogOptions({ ...env, IFC_MOUNT_BFF_URL: "http://catalog.example" }), /HTTPS/);
+        assert.throws(() => mountSectionCatalogOptions({ ...env, IFC_MOUNT_DEFAULT_PIPE_OUTSIDE_DIAMETER: "2.375" }), /NOMINAL_THICKNESS/);
+    });
+
+    it("loads local JSON catalog settings with file precedence and optional environment fallback", () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ifc-catalog-config-"));
+        const file = path.join(directory, "mount-catalog.local.json");
+        const env = { IFC_MOUNT_BFF_URL: "https://env.example", IFC_MOUNT_SECTIONS_URL: "https://sections.example",
+            IFC_MOUNT_ACCESS_TOKEN: "env-test-token" };
+        try {
+            assert.equal(mountSectionCatalogOptions(env, file).bffUrl, env.IFC_MOUNT_BFF_URL);
+            fs.writeFileSync(file, JSON.stringify({
+                IFC_MOUNT_BFF_URL: "https://file.example", IFC_MOUNT_ACCESS_TOKEN: "file-test-token",
+                IFC_MOUNT_DEFAULT_PIPE_OUTSIDE_DIAMETER: 2.375, IFC_MOUNT_DEFAULT_PIPE_NOMINAL_THICKNESS: "0.154",
+            }));
+            const options = mountSectionCatalogOptions(env, file);
+            assert.equal(options.bffUrl, "https://file.example");
+            assert.equal(options.sectionsUrl, env.IFC_MOUNT_SECTIONS_URL);
+            assert.equal(options.accessToken, "file-test-token");
+            assert.deepEqual(options.defaultPipe, { outsideDiameter: 2.375, nominalThickness: 0.154 });
+            fs.writeFileSync(file, JSON.stringify({ IFC_MOUNT_ACCESS_TOKEN: "" }));
+            assert.equal(mountSectionCatalogOptions(env, file).accessToken, "env-test-token");
+            fs.writeFileSync(file, JSON.stringify(env));
+            assert.equal(mountSectionCatalogOptions({}, file).accessToken, "env-test-token");
+        } finally {
+            if (fs.existsSync(file)) fs.unlinkSync(file);
+            fs.rmdirSync(directory);
+        }
+    });
+
+    it("rejects malformed catalog JSON and invalid settings without exposing token values", () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ifc-catalog-config-"));
+        const file = path.join(directory, "mount-catalog.local.json");
+        try {
+            for (const content of ['{"IFC_MOUNT_ACCESS_TOKEN": "private-token",', '[]',
+                '{"IFC_MOUNT_ACCESS_TOKEN": 123}', '{"IFC_MOUNT_SECTIONS_URl": "typo"}']) {
+                fs.writeFileSync(file, content);
+                assert.throws(() => mountSectionCatalogOptions({}, file), (error: Error) =>
+                    /configuration/.test(error.message) && !error.message.includes("private-token"));
+            }
+        } finally {
+            if (fs.existsSync(file)) fs.unlinkSync(file);
+            fs.rmdirSync(directory);
+        }
+    });
+
+    it("extracts mount properties and source member endpoints using shared registries", () => {
+        for (const type of ["LowProfilePlatform", "SectorFrame", "Standoff", "T-Arm", "FutureType"]) {
+            const result = convertIfcToCommonData(mountFixture(fixture(), type), "mount.ifc");
+            const mount = result.data.mounts![0];
+            assert.equal(mount.id, "1");
+            assert.equal(mount.type, type);
+            assert.equal(mount.elevation, 100);
+            assert.equal(mount.standoff, 3.45);
+            assert.equal(mount.faceRotation, 22.903);
+            assert.equal(mount.radCenterIfcId, "9200");
+            assert.deepEqual(mount.members, ["9240"]);
+            const member = result.data.members.find((entry) => entry.id === "9240")!;
+            assert.equal(member.sourceKind, "mount");
+            assert.equal(member.memberType, "Tieback");
+            assert.equal(member.sectionProfile, "Pipe_2.38_1.02");
+            assert.equal(member.sectionName, "Pipe 2STD");
+            assert.equal(member.materialName, "A36");
+            assert.equal(member.materialId, undefined);
+            assert.equal(member.sectionId, undefined);
+            assert.equal(member.betaAngleDegrees, 45);
+            assert(member.extractionIssues!.some((issue) => issue.includes("not normalized")));
+            const node = result.data.nodes.find((entry) => entry.id === member.startNodeId)!;
+            assert.deepEqual([node.x, node.y, node.z], [0, 1, -1]);
+            assert(result.data.members.some((entry) => entry.id !== member.id && entry.startNodeId === node.id));
+            assert.equal(result.counts.bracingMembers, 3);
+            assert(result.warnings.some((warning) => warning.includes("mount member sections are not normalized")));
+        }
+    });
+
+    it("extracts mounts from monopoles and reports incomplete or invalid source data", () => {
+        const input = mountFixture(monopoleFixture(), "Standoff");
+        const result = convertIfcToCommonData(input.replace("IFCTEXT('1,2,3')", "IFCTEXT('')"), "mount.ifc");
+        const mount = result.data.mounts![0];
+        const member = result.data.members.find((entry) => entry.id === mount.members[0])!;
+        assert.equal(result.data.poles!.length, 1);
+        assert.equal(member.endNodeId, undefined);
+        assert(member.extractionIssues!.some((issue) => issue.includes("Missing End Point")));
+        assert.throws(() => convertIfcToCommonData(input.replace("IFCREAL(22.903)", "IFCTEXT('bad')"), "bad.ifc"), /Facerotation/);
+        assert.throws(() => convertIfcToCommonData(input.replace("#9230,(#9240)", "#9200,(#9240)"), "orphan.ifc"), /no Mount ancestor/);
+    });
+
+    it("keeps mount details and member references in compact output with all flags", () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ifc-mount-"));
+        const input = path.join(directory, "input.ifc");
+        const output = path.join(directory, "output.json");
+        try {
+            fs.writeFileSync(input, mountFixture());
+            convertIfcToCommonDataFiles([input, output, "--compact", "--allowPartial", "--calculateSectionProfiles"]);
+            const data = JSON.parse(fs.readFileSync(output, "utf8"));
+            const mount = data.mounts[0];
+            const member = data.members.find((entry: { id: string }) => entry.id === mount.members[0]);
+            assert.equal(mount.type, "SectorFrame");
+            assert.equal(mount.propertySets, undefined);
+            assert.equal(member.propertySets, undefined);
+            assert.equal(member.sectionProfile, "Pipe_2.38_1.02");
+            assert(data.nodes.some((node: { id: string }) => node.id === member.endNodeId));
+        } finally {
+            for (const file of [input, output]) if (fs.existsSync(file)) fs.unlinkSync(file);
+            fs.rmdirSync(directory);
+        }
+    });
+
     it("extracts pole members and endpoints without inventing sections or panels", () => {
         const { data } = convertIfcToCommonData(monopoleFixture(), "pole.ifc");
         assert.equal(data.towerInformation.type, "Monopole");

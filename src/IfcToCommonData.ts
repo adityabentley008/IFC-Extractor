@@ -1,4 +1,4 @@
-import { CommonData, Face, Member, MemberGroup, Panel, Pole, ProjectData, SourceProperties, TowerInformation } from "./CommonData";
+import { CommonData, Face, Member, MemberGroup, Mount, Panel, Pole, ProjectData, SourceProperties, TowerInformation } from "./CommonData";
 import { IfcModel } from "./ifc/IfcModel";
 import { IfcEntity } from "./ifc/IfcTypes";
 import { finite, stepText } from "./ifc/StepParser";
@@ -182,6 +182,74 @@ function poleData(model: IfcModel, hierarchy: PanelHierarchy, builder: PhysicalM
     return pole;
 }
 
+function mountId(raw: string): string {
+    return /^\d+\.(0*)$/.test(raw) ? raw.slice(0, raw.indexOf(".")) : raw;
+}
+
+function mountData(model: IfcModel, hierarchy: PanelHierarchy, builder: PhysicalMemberBuilder,
+    entity: IfcEntity, entities: IfcEntity[]): Mount {
+    const id = mountId(model.required(entity.id, "MountID"));
+    const ancestry = model.ancestry(entity.id);
+    const radCenter = ancestry.slice(1).find((parent) => model.property(parent, "ComponentName") === "RadCenter");
+    const mount: Mount = {
+        id, label: model.property(entity.id, "Label") || model.property(entity.id, "User Label") || stepText(entity.args[2]),
+        sourceIfcId: String(entity.id), members: [],
+        ...(radCenter === undefined ? {} : { radCenterIfcId: String(radCenter) }),
+        ...propertySets(model, entity.id),
+    };
+    for (const [source, target] of [
+        ["Name", "name"], ["Type", "type"], ["Manufacturer", "manufacturer"], ["ModelName", "modelName"],
+        ["Location", "location"], ["Classification", "classification"], ["Operator", "operator"],
+        ["SourceAppElement ID", "sourceElementId"],
+    ] as Array<[string, "name" | "type" | "manufacturer" | "modelName" | "location" | "classification" | "operator" | "sourceElementId"]>) {
+        const value = model.property(entity.id, source);
+        if (value !== undefined) mount[target] = value;
+    }
+    for (const [source, target] of [
+        ["Elevation", "elevation"], ["Azimuth", "azimuth"], ["AbsoluteAzimuth", "absoluteAzimuth"],
+        ["Height", "height"], ["Width", "width"], ["Stand", "standoff"], ["Weight", "weight"],
+        ["Number Of Faces", "numberOfFaces"], ["Facerotation", "faceRotation"],
+    ] as Array<[string, "elevation" | "azimuth" | "absoluteAzimuth" | "height" | "width" | "standoff" | "weight" | "numberOfFaces" | "faceRotation"]>) {
+        const value = model.property(entity.id, source);
+        if (value !== undefined) mount[target] = finite(value, `Mount ${id}.${source}`);
+    }
+    for (const entry of entities) {
+        const member: Member = {
+            id: String(entry.id), sourceKind: "mount",
+            label: model.property(entry.id, "User Label") || stepText(entry.args[2]),
+            sourceElementId: `IFC_${stepText(entry.args[0])}`,
+            ...propertySets(model, entry.id),
+        };
+        for (const [source, target] of [["Start Point", "startNodeId"], ["End Point", "endNodeId"]] as const) {
+            const value = model.property(entry.id, source);
+            if (value) member[target] = builder.nodes.resolve(value);
+            else (member.extractionIssues ??= []).push(`Missing ${source} on IFC #${entry.id}.`);
+        }
+        if (member.startNodeId && member.startNodeId === member.endNodeId) {
+            (member.extractionIssues ??= []).push(`Identical endpoints on mount member #${entry.id}.`);
+        }
+        const beta = model.property(entry.id, "BetaAngle");
+        if (beta !== undefined && beta !== "") member.betaAngleDegrees = finite(beta, `Mount member #${entry.id}.BetaAngle`);
+        for (const [source, target] of [
+            ["Type", "memberType"], ["TypeOfMember", "typeOfMember"], ["WindDescription", "windDescription"],
+            ["SectionName", "sectionName"], ["Section", "sectionProfile"], ["MaterialName", "materialName"],
+        ] as Array<[string, "memberType" | "typeOfMember" | "windDescription" | "sectionName" | "sectionProfile" | "materialName"]>) {
+            const value = model.property(entry.id, source);
+            if (value !== undefined) member[target] = value;
+        }
+        (member.extractionIssues ??= []).push("Mount member section geometry is not normalized; source section labels are retained.");
+        const groups = hierarchy.extraGroups(entry.id, "");
+        if (groups.length) member.memberGroups = groups;
+        hierarchy.members.push(member);
+        hierarchy.memberIds.add(entry.id);
+        hierarchy.nonPanelMemberCount++;
+        mount.members.push(member.id);
+    }
+    const groups = hierarchy.extraGroups(entity.id, "");
+    if (groups.length) mount.memberGroups = groups;
+    return mount;
+}
+
 export function convertIfcToCommonData(ifc: string, fileName: string, options: { allowPartial?: boolean; calculateSectionProfiles?: boolean } = {}): IfcToCommonDataResult {
     if (!fileName) throw new Error("An IFC source file name is required.");
     const model = new IfcModel(ifc, true);
@@ -203,6 +271,24 @@ export function convertIfcToCommonData(ifc: string, fileName: string, options: {
         }
         poleIds.add(id);
     }
+    const mounts = model.components("Mount");
+    const mountIds = new Set<string>();
+    const mountEntities = new Set(mounts.map((mount) => mount.id));
+    for (const mount of mounts) {
+        const id = mountId(model.required(mount.id, "MountID"));
+        if (mountIds.has(id) || !model.ancestry(mount.id).includes(tower.entity.id)) {
+            throw new Error(`Duplicate mount ID or invalid mount hierarchy at #${mount.id}.`);
+        }
+        mountIds.add(id);
+    }
+    const membersByMount = new Map<number, IfcEntity[]>();
+    for (const member of model.components("MountMember")) {
+        const parent = model.ancestry(member.id).slice(1).find((id) => mountEntities.has(id));
+        if (parent === undefined) throw new Error(`Mount member #${member.id} has no Mount ancestor.`);
+        const entries = membersByMount.get(parent) ?? [];
+        entries.push(member);
+        membersByMount.set(parent, entries);
+    }
     const warnings = monopole ? [
         "Common X preserves tower and site components connected by IFC nesting or aggregation; only supported geometry is normalized.",
         "Pole dimensions are exported source values; their units have not been independently established. Endpoint properties are Y-up metres and rounded by IFC export.",
@@ -215,9 +301,12 @@ export function convertIfcToCommonData(ifc: string, fileName: string, options: {
     const sites = model.entitiesOfType("IFCSITE");
     if (sites.length !== 1) throw new Error("Expected one IFC site with Site_Data geolocation.");
     const hierarchy = new PanelHierarchy(model, builder, new Set([sites[0].id, tower.entity.id,
-        ...tower.panels.map((panel) => panel.id), ...poles.map((pole) => pole.id)]));
+        ...tower.panels.map((panel) => panel.id), ...poles.map((pole) => pole.id),
+        ...mounts.map((mount) => mount.id), ...[...membersByMount.values()].reduce<IfcEntity[]>((all, entries) => all.concat(entries), []).map((member) => member.id)]));
     const panels = tower.panels.map((panel) => panelData(model, hierarchy, panel, tower.entity));
     const poleValues = poles.map((pole) => poleData(model, hierarchy, builder, pole));
+    const mountValues = mounts.map((mount) => mountData(model, hierarchy, builder, mount, membersByMount.get(mount.id) ?? []));
+    if (mountValues.length) warnings.push("Mount dimensions are unconverted source values with unconfirmed units; mount member sections are not normalized, even with --calculateSectionProfiles.");
     const siteGroups = hierarchy.extraGroups(sites[0].id, "");
     const towerGroups = hierarchy.extraGroups(tower.entity.id, "");
     const { members } = hierarchy;
@@ -269,9 +358,11 @@ export function convertIfcToCommonData(ifc: string, fileName: string, options: {
                 panelWeight: { unit: "unknown" } } : { poleDimensions: { unit: "unknown", basis: "unconverted OpenTower pole properties" } }),
             towerDimensions: { unit: "ft", basis: "OpenTower tower properties" },
             sectionDimensions: { unit: "in", basis: "legacy connector profile convention" },
+            ...(mountValues.length ? { mountDimensions: { unit: "unknown", basis: "unconverted OpenTower mount properties" } } : {}),
         },
         coordinateSystem: { upAxis: "Y", basis: "OpenTower endpoint properties" },
-        projectData, towerInformation: information, ...(monopole ? { poles: poleValues } : { panels }), nodes: builder.nodes.data, members,
+        projectData, towerInformation: information, ...(monopole ? { poles: poleValues } : { panels }),
+        ...(mountValues.length ? { mounts: mountValues } : {}), nodes: builder.nodes.data, members,
         sections: builder.sections.data, materials: builder.materials.data,
         notes: [...warnings, "projectData.projectId and some source element identifiers are generated for connector compatibility; they are not original source IDs."],
     };

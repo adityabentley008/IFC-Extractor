@@ -5,6 +5,8 @@ import { buildProjectData, buildTowerInformation, conversionWarnings, readTower 
 import { element, writeOtxml } from "./ifc/otxml/Xml";
 export { convertIfcToCommonData } from "./IfcToCommonData";
 export type { IfcToCommonDataResult } from "./IfcToCommonData";
+export { resolveMountSections, mountSectionCatalogOptions } from "./MountSectionCatalog";
+export type { MountSectionCatalogOptions } from "./MountSectionCatalog";
 
 export interface IfcToOtxmlResult {
     xml: string;
