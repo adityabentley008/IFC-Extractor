@@ -219,8 +219,26 @@ async function collectionMountSectionDetails(queries: SectionQuery[], options: M
     request: CatalogRequest, warnings: string[]): Promise<Map<string, Record<string, number> | undefined>> {
     const result = new Map<string, Record<string, number> | undefined>();
     if (!queries.length) return result;
-    const response = await request(options.sectionsUrl, queries.map(({ tableName, designation: name }) => ({ tableName, designation: name })), options.accessToken);
-    if (!Array.isArray(response)) throw new Error("Mount section API response must be an array.");
+    // The sections API requires each request body to have distinct table names, so queries
+    // sharing a table are spread round-robin across successive requests.
+    const grouped = new Map<string, SectionQuery[]>();
+    for (const query of queries) {
+        const group = grouped.get(query.tableName);
+        if (group) group.push(query);
+        else grouped.set(query.tableName, [query]);
+    }
+    const batches: SectionQuery[][] = [];
+    for (const group of grouped.values()) group.forEach((query, index) => {
+        if (!batches[index]) batches[index] = [];
+        batches[index].push(query);
+    });
+    const response: unknown[] = [];
+    for (const batch of batches) {
+        const queryBody = batch.map(({ tableName, designation: name }) => ({ tableName, designation: name }));
+        const part = await request(options.sectionsUrl, queryBody, options.accessToken);
+        if (!Array.isArray(part)) throw new Error("Mount section API response must be an array.");
+        response.push(...part);
+    }
     const requested = new Map(queries.map((query): [string, SectionQuery] => [queryKey(query), query]));
     for (const raw of response) {
         const item = object(raw, "Mount section API item");

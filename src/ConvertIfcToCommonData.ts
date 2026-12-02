@@ -2,14 +2,14 @@
 import * as fs from "fs";
 import * as path from "path";
 import { convertIfcToCommonData } from "./IfcToCommonData";
-import { mountSectionCatalogOptions, resolveMountSections } from "./MountSectionCatalog";
+import { MountSectionCatalogOptions, mountSectionCatalogOptions, resolveMountSections } from "./MountSectionCatalog";
 
-export function convertIfcToCommonDataFiles(args: string[]): void | Promise<void> {
+export function convertIfcToCommonDataFiles(args: string[], catalogOptions?: MountSectionCatalogOptions): void | Promise<void> {
     const [input, output, ...flags] = args;
     if (!input || !output || input.startsWith("--") || output.startsWith("--") ||
-        flags.some((flag) => !["--allow-partial", "--allowPartial", "--compact", "--calculateSectionProfiles", "--resolveMountSections"].includes(flag)) ||
+        flags.some((flag) => !["--allow-partial", "--allowPartial", "--compact", "--calculateSectionProfiles"].includes(flag)) ||
         new Set(flags).size !== flags.length || (flags.includes("--allow-partial") && flags.includes("--allowPartial"))) {
-        throw new Error("Usage: ifc-to-common input.ifc output.json [--allow-partial] [--compact] [--calculateSectionProfiles] [--resolveMountSections]");
+        throw new Error("Usage: ifc-to-common input.ifc output.json [--allow-partial] [--compact] [--calculateSectionProfiles]");
     }
     if (path.resolve(input).toLowerCase() === path.resolve(output).toLowerCase()) throw new Error("Output must not overwrite an input file.");
     const result = convertIfcToCommonData(fs.readFileSync(input, "utf8"), path.basename(input), {
@@ -24,8 +24,8 @@ export function convertIfcToCommonDataFiles(args: string[]): void | Promise<void
         fs.writeFileSync(output, `${json}\n`, { encoding: "utf8", flag: "wx" });
         console.log(`Created ${output}: ${JSON.stringify(result.counts)}`);
     };
-    if (flags.includes("--resolveMountSections") && result.data.mounts?.length) {
-        return resolveMountSections(result.data, mountSectionCatalogOptions()).then(() => {
+    if (result.data.mounts?.length) {
+        return resolveMountSections(result.data, catalogOptions || mountSectionCatalogOptions()).then(() => {
             result.warnings = result.data.notes || [];
             write();
         });

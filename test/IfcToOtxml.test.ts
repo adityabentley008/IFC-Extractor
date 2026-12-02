@@ -203,17 +203,20 @@ describe("OpenTower IFC to OTXML", () => {
                 data.members.push(member);
                 mount.members.push(member.id);
             }
+            const received: Array<{ tableName: string; designation: string }> = [];
             const warnings = await resolveMountSections(data, {
                 bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example", accessToken: "test-token",
                 ...(withFallback ? { defaultPipe: { outsideDiameter: 2.375, nominalThickness: 0.154 } } : {}),
                 request: async (_url, body) => {
                     const queries = body as Array<{ tableName: string; designation: string }>;
-                    assert.equal(queries.length, 18);
-                    return queries.slice(0, 17).map((query, index) => ({
-                        ...query, results: index === 1 ? [] : [{ data: { OD: 2.375, ID: 2.067 } }],
+                    assert.equal(new Set(queries.map((query) => query.tableName)).size, queries.length);
+                    received.push(...queries);
+                    return queries.filter((query) => query.designation !== "Pipe 17").map((query) => ({
+                        ...query, results: query.designation === "Pipe 1" ? [] : [{ data: { OD: 2.375, ID: 2.067 } }],
                     }));
                 },
             });
+            assert.equal(received.length, 18);
             assert(data.members.find((member) => member.id === "9240")!.sectionId);
             for (const id of ["extra-1", "extra-17"]) {
                 const member = data.members.find((entry) => entry.id === id)!;
@@ -231,6 +234,7 @@ describe("OpenTower IFC to OTXML", () => {
         const mount = data.mounts![0];
         mount.manufacturer = "Maker";
         mount.modelName = "Model";
+        const sectionQueries: Array<{ tableName: string; designation: string }> = [];
         const warnings = await resolveMountSections(data, {
             bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example", accessToken: "test-token",
             defaultPipe: { outsideDiameter: 2.375, nominalThickness: 0.154 },
@@ -240,11 +244,14 @@ describe("OpenTower IFC to OTXML", () => {
                     { SectionName: "Pipe 2STD", ShapeName: "PIPE" },
                     { SectionName: "PIPE 2STD", ShapeName: "ROUND" },
                 ] };
+                // Both catalog matches map to RoundHSSPipeSection, so each call carries one query.
                 const queries = body as Array<{ tableName: string; designation: string }>;
-                assert.equal(queries.length, 2);
-                return queries.slice(0, 1).map((query) => ({ ...query, results: [{ data: { OD: 2.375, ID: 2.067 } }] }));
+                assert.equal(queries.length, 1);
+                sectionQueries.push(...queries);
+                return queries.filter((query) => query.designation === "Pipe 2STD").map((query) => ({ ...query, results: [{ data: { OD: 2.375, ID: 2.067 } }] }));
             },
         });
+        assert.equal(sectionQueries.length, 2);
         const member = data.members.find((entry) => entry.id === "9240")!;
         assert(warnings.some((warning) => warning.includes("some matching catalog sections were not returned")));
         assert.equal(member.sectionId, undefined);
@@ -374,13 +381,18 @@ describe("OpenTower IFC to OTXML", () => {
         assert.throws(() => convertIfcToCommonData(input.replace("#9230,(#9240)", "#9200,(#9240)"), "orphan.ifc"), /no Mount ancestor/);
     });
 
-    it("keeps mount details and member references in compact output with all flags", () => {
+    it("automatically resolves mount sections in compact CLI output with all flags", async () => {
         const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ifc-mount-"));
         const input = path.join(directory, "input.ifc");
         const output = path.join(directory, "output.json");
         try {
             fs.writeFileSync(input, mountFixture());
-            convertIfcToCommonDataFiles([input, output, "--compact", "--allowPartial", "--calculateSectionProfiles"]);
+            await convertIfcToCommonDataFiles([input, output, "--compact", "--allowPartial", "--calculateSectionProfiles"], {
+                bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example", accessToken: "test-token",
+                request: async (_url, body) => (body as Array<{ tableName: string; designation: string }>).map((query) => ({
+                    ...query, results: [{ data: { OD: 2.375, ID: 2.067 } }],
+                })),
+            });
             const data = JSON.parse(fs.readFileSync(output, "utf8"));
             const mount = data.mounts[0];
             const member = data.members.find((entry: { id: string }) => entry.id === mount.members[0]);
@@ -388,9 +400,30 @@ describe("OpenTower IFC to OTXML", () => {
             assert.equal(mount.propertySets, undefined);
             assert.equal(member.propertySets, undefined);
             assert.equal(member.sectionProfile, "Pipe_2.38_1.02");
+            const section = data.sections.find((entry: { id: string }) => entry.id === member.sectionId);
+            assert.deepEqual(section.dimensions, { OuterDiameter: 2.375, InnerDiameter: 2.067 });
             assert(data.nodes.some((node: { id: string }) => node.id === member.endNodeId));
+            assert.throws(() => convertIfcToCommonDataFiles([input, output, "--resolveMountSections"]), /Usage/);
         } finally {
             for (const file of [input, output]) if (fs.existsSync(file)) fs.unlinkSync(file);
+            fs.rmdirSync(directory);
+        }
+    });
+
+    it("does not write mount output when automatic catalog resolution fails", async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ifc-mount-error-"));
+        const input = path.join(directory, "input.ifc");
+        const output = path.join(directory, "output.json");
+        try {
+            fs.writeFileSync(input, mountFixture());
+            await assert.rejects(() => Promise.resolve(convertIfcToCommonDataFiles([input, output], {
+                bffUrl: "https://catalog.example", sectionsUrl: "https://sections.example", accessToken: "test-token",
+                request: async () => { throw new Error("Catalog unavailable"); },
+            })), /Catalog unavailable/);
+            assert.equal(fs.existsSync(output), false);
+        } finally {
+            if (fs.existsSync(input)) fs.unlinkSync(input);
+            if (fs.existsSync(output)) fs.unlinkSync(output);
             fs.rmdirSync(directory);
         }
     });

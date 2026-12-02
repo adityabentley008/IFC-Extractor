@@ -6,10 +6,10 @@ conventions for `SelfSupported` towers.
 Common-data extraction also supports OpenTower monopole exports with explicit
 `Pole` components; direct OTXML conversion remains SST-only.
 
-**The IFC is the only required input file.** No original OTXML, section catalog, EC schema,
-iModel credentials, connector installation, or connector source imports are
-required. The package produces OTXML; it does not create an iModel.
-Optional mount-section enrichment uses authenticated catalog APIs as described below.
+No original OTXML, EC schema, connector installation, or connector source imports
+are required. The package produces OTXML; it does not create an iModel.
+Common-data extraction automatically uses authenticated catalog APIs when mounts
+are present; inputs without mounts do not require catalog configuration.
 
 ## IFC to common data X
 
@@ -55,12 +55,12 @@ mount properties, type, IFC identity, parent rad-center IFC ID, and IDs of
 its members. The shared `members` and `nodes` arrays contain those members
 and their source endpoint coordinates. Source types are preserved as-is, with
 no mount-type allowlist. Mount section/profile and material names are retained,
-but mount-member section geometry and material assignments are not normalized from IFC;
-each affected member has an `extractionIssues` entry. This remains true with
-`--calculateSectionProfiles`. Mount dimension units have not been confirmed;
+but mount-member section geometry and material assignments are not normalized from IFC.
+The CLI automatically resolves mount sections from catalog APIs; unresolved and
+substituted members have `extractionIssues` entries. `--calculateSectionProfiles`
+does not calculate mount contours. Mount dimension units have not been confirmed;
 the values are unconverted and labeled `unknown`. `--compact` still retains
 the normalized mount details but removes additional source property sets.
-Use `--resolveMountSections` for optional catalog-based section assignments.
 
 The independent OTXML generator consumes `mounts` and writes MountProperties,
 Mounts, and MountNodes for SST and monopole towers. It omits missing mount
@@ -69,15 +69,17 @@ those members, so XSD-valid output alone does not guarantee a usable iModel.
 
 ### Mount section catalogs (TypeScript)
 
-`--resolveMountSections` ports the Detector catalog lookup and section collection
-flow to TypeScript. It does not import, execute or require the reference Python
-files, SQLite databases, or the Detector installation. Ordinary extraction remains
-offline and unchanged without this flag. The flag can be combined with
-`--compact`, `--allowPartial` and `--calculateSectionProfiles`.
+The extraction CLI automatically resolves mount sections using the Detector
+catalog lookup and section collection flow ported to TypeScript. It does not
+import, execute or require the reference Python files, SQLite databases, or the
+Detector installation. Extraction without mounts remains offline. All existing
+flags (`--compact`, `--allowPartial`, and `--calculateSectionProfiles`) can be
+combined with automatic resolution.
 
 Edit [mount-catalog.local.json](./mount-catalog.local.json) in the package root
-and fill in these settings. The file is loaded automatically when
-`--resolveMountSections` is used; no PowerShell environment setup is required.
+and fill in these settings. The file is loaded automatically for inputs with
+mounts; no PowerShell environment setup is required. Missing credentials or
+failed API requests stop extraction before the output is written.
 It is ignored by Git because it contains your token. On a fresh checkout, copy
 [mount-catalog.example.json](./mount-catalog.example.json) to
 `mount-catalog.local.json` first.
@@ -104,7 +106,7 @@ download URL. Network requests time out and malformed/error responses stop extra
 without writing output; authentication/service failures never masquerade as missing sections.
 
 ```powershell
-npm run extract -- "C:\data\mounts.ifc" "C:\data\mounts-sections.json" --compact --resolveMountSections
+npm run extract -- "C:\data\mounts.ifc" "C:\data\mounts-sections.json" --compact
 ```
 
 Mount type/manufacturer/model select the catalog. Section names match its
@@ -141,7 +143,8 @@ multiple results, the first is used as in the legacy implementation, with a
 warning. Assignments are applied only after the remaining response has been
 validated.
 
-For API callers, the existing synchronous extraction API stays unchanged:
+For API callers, the low-level synchronous extraction API stays unchanged and
+does not perform network requests. Resolve mounts explicitly after calling it:
 
 ```ts
 const result = convertIfcToCommonData(ifcText, fileName);
