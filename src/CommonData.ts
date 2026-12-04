@@ -74,7 +74,7 @@ export interface Node {
 
 export interface Member extends SourceProperties {
     id: string;
-    sourceKind?: "pole" | "mount";
+    sourceKind?: "pole" | "mount" | "mountPipe";
     startNodeId?: string;
     endNodeId?: string;
     sectionId?: string;
@@ -178,6 +178,47 @@ export interface Mount extends SourceProperties {
     memberGroups?: MemberGroup[];
 }
 
+export interface MountPipe extends SourceProperties {
+    id: string;
+    label: string;
+    sourceIfcId: string;
+    mountId: string;
+    sourceElementId?: string;
+    name?: string;
+    manufacturer?: string;
+    modelName?: string;
+    location?: string;
+    type?: string;
+    classification?: string;
+    allocation?: string;
+    lrOrdinalNumber?: string;
+    antennaRefId?: string;
+    antennaNames?: string;
+    faceRef?: string;
+    face?: string;
+    antennaOrientation?: string;
+    adjacentForeignPipe?: string;
+    materialName?: string;
+    elevation?: number;
+    lateralOffset?: number;
+    verticalOffset?: number;
+    horizontalOffset?: number;
+    topElevation?: number;
+    bottomElevation?: number;
+    height?: number;
+    outerDiameter?: number;
+    innerDiameter?: number;
+    weight?: number;
+    thickness?: number;
+    absoluteAzimuth?: number;
+    adjacentForeignPipeDistance?: number;
+    yaw?: number;
+    pitch?: number;
+    roll?: number;
+    members: string[];
+    memberGroups?: MemberGroup[];
+}
+
 export interface Unit { unit: string; basis?: string; }
 export interface Material {
     id: string;
@@ -203,6 +244,7 @@ export interface CommonData {
     panels?: Panel[];
     poles?: Pole[];
     mounts?: Mount[];
+    mountPipes?: MountPipe[];
     nodes: Node[];
     members: Member[];
     sections: Section[];

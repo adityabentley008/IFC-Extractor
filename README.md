@@ -67,6 +67,28 @@ Mounts, and MountNodes for SST and monopole towers. It omits missing mount
 section IDs and warns: the connector needs valid section assignments to render
 those members, so XSD-valid output alone does not guarantee a usable iModel.
 
+### Mount pipes
+
+OpenTower `MountPipe` objects are extracted into `mountPipes`, linked by
+`mountId` to their parent mount. Each pipe's `members` references a shared
+top-level member with `sourceKind: "mountPipe"` and shared endpoint nodes.
+Source properties including diameter, thickness, offsets, elevations, angles,
+material, and antenna references are preserved without unit conversion.
+Property sets remain available unless `--compact` is used.
+
+The extractor calculates endpoints by identifying the axis and end-ring
+centres of the IFC mesh after applying IFC placement and mapped geometry
+transforms, then converts IFC spatial coordinates to Y-up metres. These are
+derived values, not explicit source endpoint properties. IFC placement
+rotations are applied by the geometry reader; source yaw, pitch and roll are
+retained but are not separately applied a second time. Where available, source
+top/bottom elevations are cross-checked assuming feet; differences over 0.1 m
+produce a warning. Verify both units and calculated geometry. Meshes whose axis
+cannot be identified leave endpoint IDs absent and report `extractionIssues`.
+MountPipe section IDs are not yet normalized. The independent OTXML generator
+serializes `mountPipes`, using existing section `1` as the fallback for missing
+section IDs with a warning. Verify its geometry against each pipe before use.
+
 ### Mount section catalogs (TypeScript)
 
 The extraction CLI automatically resolves mount sections using the Detector

@@ -9,6 +9,9 @@ import { angleContour, fixture } from "./fixtures/TowerIfc";
 import { convertIfcToCommonData } from "../src/IfcToCommonData";
 import { convertIfcToCommonDataFiles } from "../src/ConvertIfcToCommonData";
 import { CatalogRequest, MountSectionCatalogOptions, mountSectionCatalogOptions, resolveMountSections } from "../src/MountSectionCatalog";
+import { Point3d } from "@itwin/core-geometry";
+import { mountPipeEndpoints } from "../src/ifc/geometry/MountPipeEndpoints";
+import { stepText } from "../src/ifc/StepParser";
 
 function all(node: Element, name: string): Element[] {
     const found = node.name === name ? [node] : [];
@@ -91,7 +94,84 @@ ENDSEC;
 END-ISO`);
 }
 
+function mountPipeFixture(input = mountFixture(fixture("tube"))): string {
+    const beam = /^#\d+=IFCBEAM\([^,]+,\$,[^,]+,\$,\$,(#\d+),(#\d+),\$\);/m.exec(input);
+    if (!beam) throw new Error("Missing fixture beam geometry.");
+    return input.replace(/\r?\nENDSEC;\r?\nEND-ISO/, `
+#9300=IFCELEMENTASSEMBLY('pipes',$,'MountPipes',$,$,$,$,$,$,$);
+#9301=IFCPROPERTYSINGLEVALUE('ComponentName',$,IFCTEXT('MountPipes'),$);
+#9302=IFCPROPERTYSET('props',$,'[OpenTower].[MountPipes]',$,(#9301));
+#9303=IFCRELDEFINESBYPROPERTIES('props',$,$,$,(#9300),#9302);
+#9304=IFCRELCONTAINEDINSPATIALSTRUCTURE('contained',$,$,$,(#9300),#9210);
+#9310=IFCMEMBER('pipe',$,'MountPipe_4',$,$,${beam[1]},${beam[2]},$);
+#9311=IFCPROPERTYSINGLEVALUE('ComponentName',$,IFCTEXT('MountPipe'),$);
+#9312=IFCPROPERTYSINGLEVALUE('MountPipePropertyID',$,IFCTEXT('4'),$);
+#9313=IFCPROPERTYSINGLEVALUE('MountRefId',$,IFCREAL(1.),$);
+#9314=IFCPROPERTYSINGLEVALUE('Label',$,IFCTEXT('Pipe2STD'),$);
+#9315=IFCPROPERTYSINGLEVALUE('OuterDia',$,IFCREAL(2.375),$);
+#9316=IFCPROPERTYSINGLEVALUE('Thickness',$,IFCREAL(0.154),$);
+#9317=IFCPROPERTYSINGLEVALUE('Roll',$,IFCREAL(0.),$);
+#9318=IFCPROPERTYSINGLEVALUE('TopElevation',$,IFCTEXT('6.56'),$);
+#9319=IFCPROPERTYSINGLEVALUE('BottomElevation',$,IFCTEXT('3.28'),$);
+#9320=IFCPROPERTYSET('props',$,'[OpenTower].[MountPipe]',$,(#9311,#9312,#9313,#9314,#9315,#9316,#9317,#9318,#9319));
+#9321=IFCRELDEFINESBYPROPERTIES('props',$,$,$,(#9310),#9320);
+#9322=IFCRELNESTS('nest',$,$,$,#9300,(#9310));
+ENDSEC;
+END-ISO`);
+}
+
 describe("OpenTower IFC to OTXML", () => {
+    it("decodes STEP single-byte escapes in IFC property names", () => {
+        assert.equal(stepText("'Roll (\\X\\B0)'"), "Roll (\u00b0)");
+        assert.throws(() => stepText("'bad \\X\\ZZ'"), /Unsupported STEP string escape/);
+    });
+
+    it("extracts MountPipe properties and calculated transformed endpoints for spatially contained pipes", () => {
+        const ifc = mountPipeFixture();
+        const { data, warnings } = convertIfcToCommonData(ifc, "pipe.ifc");
+        assert.equal(data.mountPipes!.length, 1);
+        const pipe = data.mountPipes![0];
+        assert.equal(pipe.id, "4");
+        assert.equal(pipe.mountId, "1");
+        assert.equal(pipe.outerDiameter, 2.375);
+        assert.equal(pipe.thickness, 0.154);
+        assert.equal(pipe.roll, 0);
+        assert.equal(pipe.sourceIfcId, "9310");
+        const member = data.members.find((entry) => entry.id === pipe.members[0])!;
+        assert.equal(member.sourceKind, "mountPipe");
+        const start = data.nodes.find((node) => node.id === member.startNodeId)!;
+        const end = data.nodes.find((node) => node.id === member.endNodeId)!;
+        for (const [actual, expected] of [[start.x, 1], [start.y, 1], [start.z, 1], [end.x, 1], [end.y, 2], [end.z, 1]]) {
+            assert(Math.abs(actual - expected) < 1e-6, `Expected ${expected}, got ${actual}; start=${JSON.stringify(start)}, end=${JSON.stringify(end)}`);
+        }
+        assert(warnings.some((warning) => warning.includes("calculated from transformed IFC mesh")));
+        assert.throws(() => convertIfcToCommonData(mountPipeFixture().replace("IFCREAL(1.),$);", "IFCREAL(9.),$);"), "bad.ifc"), /MountRefId|Duplicate|hierarchy/);
+    });
+
+    it("derives tilted pipe endpoints and rejects geometry without identifiable caps", () => {
+        const direction = [0.6, 0, 0.8];
+        const vertices = [0, 2].map((distance) => Array.from({ length: 8 }, (_, index) => {
+            const angle = index * Math.PI / 4;
+            return Point3d.create(3 + distance * direction[0] + 0.08 * Math.cos(angle) * 0.8,
+                4 + 0.08 * Math.sin(angle), 5 + distance * direction[2] - 0.08 * Math.cos(angle) * 0.6);
+        }));
+        const [start, end] = mountPipeEndpoints(vertices);
+        assert(start.distance(Point3d.create(3, 4, 5)) < 1e-6);
+        assert(end.distance(Point3d.create(4.2, 4, 6.6)) < 1e-6);
+        assert.throws(() => mountPipeEndpoints([[Point3d.create(0, 0, 0)]]), /too few/);
+    });
+
+    it("reports missing MountPipe mesh endpoints and rejects invalid parent links", () => {
+        const ifc = mountPipeFixture();
+        const missing = ifc.replace(/(#9310=IFCMEMBER\('pipe',\$,'MountPipe_4',\$,\$,#\d+,)#\d+(,\$\);)/, "$1$$$2");
+        const { data } = convertIfcToCommonData(missing, "missing-pipe-mesh.ifc");
+        const member = data.members.find((entry) => entry.id === "9310")!;
+        assert.equal(member.startNodeId, undefined);
+        assert.equal(member.endNodeId, undefined);
+        assert(member.extractionIssues!.some((issue) => issue.includes("endpoints could not be calculated")));
+        assert.throws(() => convertIfcToCommonData(ifc.replace("(#9300),#9210", "(#9300),#9200"), "orphan-pipe.ifc"), /no Mount ancestor or spatial container/);
+    });
+
     it("resolves mount sections from catalog APIs, caches lookups and preserves IFC geometry", async () => {
         const { data } = convertIfcToCommonData(mountFixture(), "mount.ifc");
         const mount = data.mounts![0];

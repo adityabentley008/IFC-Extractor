@@ -8,6 +8,8 @@ export class IfcModel {
     private readonly properties = new Map<number, Properties>();
     private readonly conflictingProperties = new Map<number, Set<string>>();
     private readonly parents = new Map<number, number>();
+    private readonly containers = new Map<number, number>();
+    private readonly conflictingContainers = new Set<number>();
     private readonly nested = new Map<number, IfcEntity[]>();
     private readonly propertyDefinitions = new Map<number, number[]>();
 
@@ -19,6 +21,13 @@ export class IfcModel {
         }
         if (extract) for (const entity of this.entities.values()) {
             if (entity.type === "IFCRELAGGREGATES") this.attachChildren(entity, true);
+            else if (entity.type === "IFCRELCONTAINEDINSPATIALSTRUCTURE") {
+                const container = references(entity.args[5])[0];
+                for (const child of references(entity.args[4])) {
+                    if (this.containers.has(child) && this.containers.get(child) !== container) this.conflictingContainers.add(child);
+                    this.containers.set(child, container);
+                }
+            }
         }
     }
 
@@ -66,7 +75,13 @@ export class IfcModel {
             if (path.includes(id)) throw new Error(`Cyclic IFC nesting at #${id}.`);
             path.push(id);
         }
+
         return path;
+    }
+
+    public spatialContainer(id: number): number | undefined {
+        if (this.conflictingContainers.has(id)) throw new Error(`Multiple spatial containers for #${id}.`);
+        return this.containers.get(id);
     }
 
     private attachProperties(relation: IfcEntity): void {

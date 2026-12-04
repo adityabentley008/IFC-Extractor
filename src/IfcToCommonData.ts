@@ -1,9 +1,12 @@
-import { CommonData, Face, Member, MemberGroup, Mount, Panel, Pole, ProjectData, SourceProperties, TowerInformation } from "./CommonData";
+import { CommonData, Face, Member, MemberGroup, Mount, MountPipe, Panel, Pole, ProjectData, SourceProperties, TowerInformation } from "./CommonData";
 import { IfcModel } from "./ifc/IfcModel";
 import { IfcEntity } from "./ifc/IfcTypes";
 import { finite, stepText } from "./ifc/StepParser";
 import { PhysicalMemberBuilder } from "./ifc/otxml/PhysicalMember";
 import { conversionWarnings, readTower, validateProjectUnits } from "./ifc/otxml/Tower";
+import { readMemberFaces } from "./ifc/geometry/MemberGeometry";
+import { mountPipeEndpoints } from "./ifc/geometry/MountPipeEndpoints";
+import { UnsupportedProfile } from "./ifc/geometry/UnsupportedProfile";
 
 export * from "./CommonData";
 
@@ -250,6 +253,69 @@ function mountData(model: IfcModel, hierarchy: PanelHierarchy, builder: Physical
     return mount;
 }
 
+function mountPipeData(model: IfcModel, hierarchy: PanelHierarchy, builder: PhysicalMemberBuilder,
+    entity: IfcEntity, parent: IfcEntity, warnings: string[]): MountPipe {
+    const id = mountId(model.required(entity.id, "MountPipePropertyID"));
+    const mount = mountId(model.required(parent.id, "MountID"));
+    const reference = model.property(entity.id, "MountRefId");
+    if (reference !== undefined && reference !== "" && mountId(reference) !== mount) {
+        throw new Error(`MountPipe #${entity.id} MountRefId does not match its parent mount.`);
+    }
+    const pipe: MountPipe = {
+        id, mountId: mount, sourceIfcId: String(entity.id), members: [String(entity.id)],
+        label: model.property(entity.id, "Label") || model.property(entity.id, "User Label") || stepText(entity.args[2]),
+        ...propertySets(model, entity.id),
+    };
+    for (const [source, target] of [
+        ["Name", "name"], ["Manufacturer", "manufacturer"], ["ModelName", "modelName"], ["Location", "location"],
+        ["Type", "type"], ["Classification", "classification"], ["Allocation", "allocation"],
+        ["LrOrdinalNumber", "lrOrdinalNumber"], ["AntennaRefId", "antennaRefId"], ["AntennaNames", "antennaNames"],
+        ["FaceRef", "faceRef"], ["Face", "face"], ["AntennaOrientation", "antennaOrientation"],
+        ["AdjacentForeignPipe", "adjacentForeignPipe"], ["MaterialName", "materialName"],
+        ["SourceAppElement ID of MountPipe", "sourceElementId"],
+    ] as Array<[string, "name" | "manufacturer" | "modelName" | "location" | "type" | "classification" | "allocation" |
+        "lrOrdinalNumber" | "antennaRefId" | "antennaNames" | "faceRef" | "face" | "antennaOrientation" | "adjacentForeignPipe" | "materialName" | "sourceElementId"]>) {
+        const value = model.property(entity.id, source);
+        if (value !== undefined) pipe[target] = value;
+    }
+    for (const [source, target] of [
+        ["Elevation", "elevation"], ["LateralOffset", "lateralOffset"], ["VerticalOffset", "verticalOffset"],
+        ["HorizontalOffset", "horizontalOffset"], ["TopElevation", "topElevation"], ["BottomElevation", "bottomElevation"],
+        ["Height", "height"], ["OuterDia", "outerDiameter"], ["InnerDia", "innerDiameter"], ["Weight", "weight"],
+        ["Thickness", "thickness"], ["AbsoluteAzimuth", "absoluteAzimuth"],
+        ["AdjacentForeignPipeDistance", "adjacentForeignPipeDistance"], ["Yaw", "yaw"], ["Pitch", "pitch"], ["Roll", "roll"],
+    ] as Array<[string, "elevation" | "lateralOffset" | "verticalOffset" | "horizontalOffset" | "topElevation" |
+        "bottomElevation" | "height" | "outerDiameter" | "innerDiameter" | "weight" | "thickness" |
+        "absoluteAzimuth" | "adjacentForeignPipeDistance" | "yaw" | "pitch" | "roll"]>) {
+        const value = model.property(entity.id, source);
+        if (value !== undefined && value !== "") pipe[target] = finite(value, `MountPipe ${id}.${source}`);
+    }
+    const member: Member = {
+        id: String(entity.id), sourceKind: "mountPipe", label: pipe.label,
+        sourceElementId: `IFC_${stepText(entity.args[0])}`,
+        extractionIssues: ["MountPipe section assignment is not normalized; source diameter and thickness are retained on the MountPipe."],
+    };
+    try {
+        const [bottom, top] = mountPipeEndpoints(readMemberFaces(entity, model.getEntity));
+        member.startNodeId = builder.nodes.resolve(`${bottom.x},${bottom.z},${-bottom.y}`);
+        member.endNodeId = builder.nodes.resolve(`${top.x},${top.z},${-top.y}`);
+        for (const [name, elevation, point] of [["BottomElevation", pipe.bottomElevation, bottom], ["TopElevation", pipe.topElevation, top]] as const) {
+            if (elevation !== undefined && Math.abs(elevation * 0.3048 - point.z) > 0.1) {
+                warnings.push(`MountPipe ${id} calculated ${name} differs from its source value assuming feet; verify elevations and units.`);
+            }
+        }
+    } catch (error) {
+        if (!(error instanceof UnsupportedProfile)) throw error;
+        (member.extractionIssues ??= []).push(`MountPipe #${entity.id} endpoints could not be calculated: ${error.message}`);
+    }
+    hierarchy.members.push(member);
+    hierarchy.memberIds.add(entity.id);
+    hierarchy.nonPanelMemberCount++;
+    const groups = hierarchy.extraGroups(entity.id, "");
+    if (groups.length) pipe.memberGroups = groups;
+    return pipe;
+}
+
 export function convertIfcToCommonData(ifc: string, fileName: string, options: { allowPartial?: boolean; calculateSectionProfiles?: boolean } = {}): IfcToCommonDataResult {
     if (!fileName) throw new Error("An IFC source file name is required.");
     const model = new IfcModel(ifc, true);
@@ -289,6 +355,22 @@ export function convertIfcToCommonData(ifc: string, fileName: string, options: {
         entries.push(member);
         membersByMount.set(parent, entries);
     }
+    const pipeEntities = model.components("MountPipe");
+    const pipeParents = new Map<number, IfcEntity>();
+    const pipeIds = new Set<string>();
+    for (const pipe of pipeEntities) {
+        const id = mountId(model.required(pipe.id, "MountPipePropertyID"));
+        if (pipeIds.has(id)) throw new Error(`Duplicate MountPipe ID ${id}.`);
+        pipeIds.add(id);
+        const ancestry = model.ancestry(pipe.id);
+        let parentId = ancestry.find((entry) => mountEntities.has(entry));
+        if (parentId === undefined) for (const entry of ancestry) {
+            const container = model.spatialContainer(entry);
+            if (container !== undefined && mountEntities.has(container)) { parentId = container; break; }
+        }
+        if (parentId === undefined) throw new Error(`MountPipe #${pipe.id} has no Mount ancestor or spatial container.`);
+        pipeParents.set(pipe.id, model.getEntity(parentId));
+    }
     const warnings = monopole ? [
         "Common X preserves tower and site components connected by IFC nesting or aggregation; only supported geometry is normalized.",
         "Pole dimensions are exported source values; their units have not been independently established. Endpoint properties are Y-up metres and rounded by IFC export.",
@@ -302,10 +384,13 @@ export function convertIfcToCommonData(ifc: string, fileName: string, options: {
     if (sites.length !== 1) throw new Error("Expected one IFC site with Site_Data geolocation.");
     const hierarchy = new PanelHierarchy(model, builder, new Set([sites[0].id, tower.entity.id,
         ...tower.panels.map((panel) => panel.id), ...poles.map((pole) => pole.id),
-        ...mounts.map((mount) => mount.id), ...[...membersByMount.values()].reduce<IfcEntity[]>((all, entries) => all.concat(entries), []).map((member) => member.id)]));
+        ...mounts.map((mount) => mount.id), ...pipeEntities.map((pipe) => pipe.id),
+        ...[...membersByMount.values()].reduce<IfcEntity[]>((all, entries) => all.concat(entries), []).map((member) => member.id)]));
     const panels = tower.panels.map((panel) => panelData(model, hierarchy, panel, tower.entity));
     const poleValues = poles.map((pole) => poleData(model, hierarchy, builder, pole));
     const mountValues = mounts.map((mount) => mountData(model, hierarchy, builder, mount, membersByMount.get(mount.id) ?? []));
+    const mountPipes = pipeEntities.map((pipe) => mountPipeData(model, hierarchy, builder, pipe, pipeParents.get(pipe.id)!, warnings));
+    if (mountPipes.length) warnings.push("MountPipe endpoints are calculated from transformed IFC mesh geometry; source yaw, pitch and roll are retained but not applied separately. Dimensions and elevation units are unconfirmed; verify geometry before use.");
     if (mountValues.length) warnings.push("Mount dimensions are unconverted source values with unconfirmed units; mount member sections are not normalized, even with --calculateSectionProfiles.");
     const siteGroups = hierarchy.extraGroups(sites[0].id, "");
     const towerGroups = hierarchy.extraGroups(tower.entity.id, "");
@@ -362,7 +447,7 @@ export function convertIfcToCommonData(ifc: string, fileName: string, options: {
         },
         coordinateSystem: { upAxis: "Y", basis: "OpenTower endpoint properties" },
         projectData, towerInformation: information, ...(monopole ? { poles: poleValues } : { panels }),
-        ...(mountValues.length ? { mounts: mountValues } : {}), nodes: builder.nodes.data, members,
+        ...(mountValues.length ? { mounts: mountValues } : {}), ...(mountPipes.length ? { mountPipes } : {}), nodes: builder.nodes.data, members,
         sections: builder.sections.data, materials: builder.materials.data,
         notes: [...warnings, "projectData.projectId and some source element identifiers are generated for connector compatibility; they are not original source IDs."],
     };

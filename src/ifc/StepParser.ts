@@ -52,7 +52,7 @@ export function stepText(raw: string): string {
             const codes: number[] = [];
             for (let i = 0; i < hex.length; i += width) codes.push(parseInt(hex.slice(i, i + width), 16));
             return size === "2" ? String.fromCharCode(...codes) : String.fromCodePoint(...codes);
-        });
+        }).replace(/\\X\\([0-9a-fA-F]{2})/g, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16)));
         if (decoded.includes("\\")) throw new Error("Unsupported STEP string escape.");
         return decoded;
     }
